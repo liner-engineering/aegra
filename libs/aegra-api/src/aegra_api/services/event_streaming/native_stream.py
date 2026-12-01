@@ -14,7 +14,7 @@ tuples, so we unwrap element 0 into ``params.data``.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from functools import lru_cache
 from typing import Any
 
@@ -65,7 +65,7 @@ async def stream_native_v3_events(
     config: dict[str, Any],
     context: dict[str, Any] | None = None,
     durability: Durability | None = None,
-) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Yield ``(method, protocol_event)`` pairs from a native v3 run.
 
     Each pair goes into the broker as one raw event; the session re-envelopes

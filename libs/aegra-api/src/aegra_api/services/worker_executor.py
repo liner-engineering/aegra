@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -38,6 +38,7 @@ from aegra_api.services.run_executor import (
 from aegra_api.services.run_status import finalize_run
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
+from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
 
 logger = structlog.getLogger(__name__)
 
@@ -53,7 +54,7 @@ def _is_valid_run_id(value: str) -> bool:
 
 async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task[None]) -> None:
     """Stop execution and persist an explicit cancellation when applicable."""
-    if not execution_task.done():
+    if not execution_task.done() and not execution_task.cancelling():
         execution_task.cancel()
     await asyncio.gather(execution_task, return_exceptions=True)
 
@@ -178,13 +179,14 @@ class WorkerExecutor(BaseExecutor):
             if pending:
                 # Requeue drain survivors instead of finalizing work that a
                 # plain crash would recover (#474).
-                drained = [
-                    run_id
+                to_cancel = {
+                    task: run_id
                     for task, run_id in self._job_tasks.items()
-                    if task in pending and run_id not in explicit_run_cancellations
-                ]
+                    if task in pending and run_id not in _timeout_cancellations
+                }
+                drained = [run_id for run_id in to_cancel.values() if run_id not in explicit_run_cancellations]
                 _shutdown_cancellations.update(drained)
-                for task in pending:
+                for task in to_cancel:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
@@ -290,7 +292,7 @@ class WorkerExecutor(BaseExecutor):
                 )
                 _timeout_cancellations.add(run_id)
                 execution_task.cancel()
-                await asyncio.gather(execution_task, return_exceptions=True)
+                await asyncio.shield(asyncio.gather(execution_task, return_exceptions=True))
 
                 identity = await _get_run_identity(run_id)
                 if identity is not None:
@@ -364,17 +366,14 @@ class WorkerExecutor(BaseExecutor):
         )
 
         try:
-            await job_task
+            await asyncio.shield(job_task)
         except asyncio.CancelledError:
             logger.info("Worker job cancelled", worker=worker_name, run_id=run_id)
         except Exception:
             logger.exception("Worker job failed", worker=worker_name, run_id=run_id)
         finally:
-            # Cancel both child tasks — job_task may still be running if
-            # this coroutine was cancelled by wait_for timeout (CancelledError
-            # is delivered to `await job_task`, but the Task itself is not
-            # cancelled automatically).
-            if not job_task.done():
+            # Each trigger requests cancellation once so graph teardown can finish.
+            if not job_task.done() and not job_task.cancelling():
                 job_task.cancel()
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -515,8 +514,15 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]))
-            .values(status="pending", claimed_by=None, lease_expires_at=None)
+            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]), RunORM.claimed_by.is_(None))
+            .values(
+                status="pending",
+                claimed_by=None,
+                lease_expires_at=None,
+                execution_params=jsonb_shallow_merge(
+                    RunORM.execution_params, jsonb_patch({"_worker_handoff": True}, "handoff")
+                ),
+            )
             .returning(RunORM.run_id)
         )
         reset_ids = [row[0] for row in result.fetchall()]
@@ -542,13 +548,16 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
 
 
 async def _release_lease(run_id: str, worker_name: str) -> None:
-    """Clear lease fields after job completion, only if this worker still owns the lease."""
+    """Release an owned claim and keep unfinished work eligible for the reaper."""
     maker = _get_session_maker()
     async with maker() as session:
         await session.execute(
             update(RunORM)
             .where(RunORM.run_id == run_id, RunORM.claimed_by == worker_name)
-            .values(claimed_by=None, lease_expires_at=None)
+            .values(
+                claimed_by=None,
+                lease_expires_at=case((RunORM.status == "running", RunORM.lease_expires_at), else_=None),
+            )
         )
         await session.commit()
 
@@ -587,7 +596,8 @@ async def _heartbeat_loop(
                 )
                 if job_task is not None and not job_task.done():
                     _lease_loss_cancellations.add(run_id)
-                    job_task.cancel()
+                    if not job_task.cancelling():
+                        job_task.cancel()
                 return
             logger.debug("Lease extended", run_id=run_id, worker=worker_name)
         except Exception:

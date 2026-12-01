@@ -79,6 +79,7 @@ class RunJob(BaseModel):
     user: User
     execution: RunExecution = RunExecution()
     behavior: RunBehavior = RunBehavior()
+    recover_checkpoint: bool = Field(default=False, exclude=True)
     # JSONB-persisted; deliberately ``dict[str, Any]`` so legacy/drifted rows stay readable via
     # ``from_run_orm``. OTEL boundary in ``merge_run_metadata`` filters at emit. Do not narrow.
     run_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -123,6 +124,7 @@ class RunJob(BaseModel):
         created_at: datetime | None = None,
     ) -> RunJob:
         """Reconstruct a RunJob from the ``execution_params`` JSONB plus the row's own columns."""
+        retries = params.get("_retry_count")
         return cls(
             identity=RunIdentity(
                 run_id=run_id,
@@ -134,5 +136,6 @@ class RunJob(BaseModel):
             user=User.model_validate(params["user"]),
             execution=RunExecution.model_validate(params["execution"]),
             behavior=RunBehavior.model_validate(params["behavior"]),
+            recover_checkpoint=params.get("_worker_handoff") is True or (isinstance(retries, int) and retries > 0),
             run_metadata=params.get("run_metadata") or {},
         )

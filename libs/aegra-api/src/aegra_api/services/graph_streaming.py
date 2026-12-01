@@ -4,7 +4,7 @@ This module provides streaming functionality for LangGraph graph executions,
 handling message accumulation, event processing, and multiple stream modes.
 """
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from typing import Any, cast
 
@@ -57,7 +57,7 @@ def _to_message_chunk(msg: BaseMessage) -> BaseMessage:
 
 
 # Type alias for stream output
-AnyStream = AsyncIterator[tuple[str, Any]]
+AnyStream = AsyncGenerator[tuple[str, Any], None]
 _INTERRUPT_KEYS = ("interrupt_before", "interrupt_after")
 
 

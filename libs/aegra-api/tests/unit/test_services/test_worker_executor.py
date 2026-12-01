@@ -702,6 +702,42 @@ class TestExecuteAndRelease:
         assert run_id not in _timeout_cancellations
 
     @pytest.mark.asyncio
+    async def test_external_cancel_waits_for_inflight_timeout_cleanup(self) -> None:
+        job = _make_run_job()
+        run_id = job.identity.run_id
+        closing = asyncio.Event()
+        allow_close = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def execute(_job: RunJob) -> None:
+            try:
+                await asyncio.Future()
+            finally:
+                closing.set()
+                await allow_close.wait()
+                closed.set()
+
+        loaded = _LoadedRun(job=job, trace={})
+        with (
+            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=loaded),
+            patch(f"{MODULE}._restore_trace_context"),
+            patch(f"{MODULE}.execute_run", side_effect=execute),
+            patch(f"{MODULE}._heartbeat_loop", new_callable=AsyncMock),
+            patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
+            patch.object(settings.worker, "BG_JOB_TIMEOUT_SECS", 0.01),
+        ):
+            task = asyncio.create_task(WorkerExecutor()._execute_and_release(run_id, "worker-0", asyncio.Semaphore(0)))
+            await asyncio.wait_for(closing.wait(), 1)
+            assert run_id in _timeout_cancellations
+            task.cancel()
+            await asyncio.sleep(0)
+            allow_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
     async def test_explicit_cancel_reads_the_job_before_its_finalize_lets_cleanup_delete_the_row(self) -> None:
         # Stateless cleanup may delete the run as soon as it is terminal, so the job must be read first.
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1145,6 +1181,39 @@ class TestStopRequeuesDrainedRuns:
             assert seen_in_flag_set == [True]
         finally:
             _shutdown_cancellations.discard("run-hung")
+
+    @pytest.mark.asyncio
+    async def test_stop_waits_for_timeout_cleanup_and_requeues_only_the_live_run(self) -> None:
+        finish_timeout = asyncio.Event()
+        live_cancelled = asyncio.Event()
+
+        async def run_until_shutdown() -> None:
+            try:
+                await asyncio.Future()
+            finally:
+                live_cancelled.set()
+
+        live = asyncio.create_task(run_until_shutdown())
+        timing_out = asyncio.create_task(finish_timeout.wait())
+        executor = WorkerExecutor()
+        executor._job_tasks = {live: "run-live", timing_out: "run-timeout"}
+        _timeout_cancellations.add("run-timeout")
+        try:
+            with (
+                patch(f"{MODULE}._requeue_drained_runs", new_callable=AsyncMock) as requeue,
+                patch.object(settings.worker, "WORKER_DRAIN_TIMEOUT", 0),
+            ):
+                stopping = asyncio.create_task(executor.stop())
+                await asyncio.wait_for(live_cancelled.wait(), 1)
+                finish_timeout.set()
+                await stopping
+
+            assert live.cancelled()
+            assert timing_out.result()
+            requeue.assert_awaited_once_with(["run-live"])
+        finally:
+            _timeout_cancellations.discard("run-timeout")
+            _shutdown_cancellations.difference_update({"run-live", "run-timeout"})
 
     @pytest.mark.asyncio
     async def test_stop_excludes_explicitly_cancelled_runs_from_requeue(self) -> None:

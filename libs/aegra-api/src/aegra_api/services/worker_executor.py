@@ -179,13 +179,14 @@ class WorkerExecutor(BaseExecutor):
             if pending:
                 # Requeue drain survivors instead of finalizing work that a
                 # plain crash would recover (#474).
-                drained = [
-                    run_id
+                to_cancel = {
+                    task: run_id
                     for task, run_id in self._job_tasks.items()
-                    if task in pending and run_id not in explicit_run_cancellations
-                ]
+                    if task in pending and run_id not in _timeout_cancellations
+                }
+                drained = [run_id for run_id in to_cancel.values() if run_id not in explicit_run_cancellations]
                 _shutdown_cancellations.update(drained)
-                for task in pending:
+                for task in to_cancel:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
@@ -291,7 +292,7 @@ class WorkerExecutor(BaseExecutor):
                 )
                 _timeout_cancellations.add(run_id)
                 execution_task.cancel()
-                await asyncio.gather(execution_task, return_exceptions=True)
+                await asyncio.shield(asyncio.gather(execution_task, return_exceptions=True))
 
                 identity = await _get_run_identity(run_id)
                 if identity is not None:

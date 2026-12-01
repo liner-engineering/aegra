@@ -7,10 +7,12 @@ Single source of truth for executing a graph run. Both LocalExecutor
 """
 
 import asyncio
+from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, cast
 
 import structlog
+from langchain_core.runnables import RunnableConfig
 
 from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
@@ -38,6 +40,17 @@ _timeout_cancellations: set[str] = set()
 
 _TIMEOUT_ERROR = "Job exceeded maximum execution time"
 _TIMEOUT_SAFE_MESSAGE = "TimeoutError: execution failed"
+
+
+def run_cancellation_reason(run_id: str) -> Literal["lease_loss", "shutdown", "timeout", "cancelled"]:
+    """Read the reason while handling cancellation in the run or its graph."""
+    if run_id in _lease_loss_cancellations:
+        return "lease_loss"
+    if run_id in _shutdown_cancellations:
+        return "shutdown"
+    if run_id in _timeout_cancellations:
+        return "timeout"
+    return "cancelled"
 
 
 async def execute_run(job: RunJob) -> None:
@@ -86,15 +99,16 @@ async def execute_run(job: RunJob) -> None:
             )
 
     except asyncio.CancelledError:
-        if run_id in _lease_loss_cancellations:
+        reason = run_cancellation_reason(run_id)
+        if reason == "lease_loss":
             resumes_elsewhere = True
             logger.info("Lease-loss cancel, skipping finalize", run_id=run_id)
-        elif run_id in _shutdown_cancellations:
+        elif reason == "shutdown":
             # Drain cancel: the run goes back to the queue, so finalizing here
             # would destroy work a plain crash (SIGKILL) recovers (#474).
             resumes_elsewhere = True
             logger.info("Shutdown drain cancel, skipping finalize for requeue", run_id=run_id)
-        elif run_id in _timeout_cancellations:
+        elif reason == "timeout":
             finalized = await finalize_run(
                 run_id,
                 thread_id,
@@ -237,6 +251,12 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
         ) as graph,
         with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
     ):
+        if job.recover_checkpoint and graph.checkpointer and not run_config["configurable"].get("checkpoint_ns"):
+            thread_config = create_thread_config(job.identity.thread_id, job.user)
+            latest = await graph.aget_state(cast("RunnableConfig", thread_config))
+            if latest.metadata and latest.metadata.get("run_id") == job.identity.run_id:
+                run_config["configurable"].pop("checkpoint_id", None)
+                execution_input = None
         if job.execution.event_streaming_v2:
             await _stream_native_v2(job, graph, execution_input, run_config, result)
         else:
@@ -259,7 +279,7 @@ async def _stream_legacy(
 ) -> None:
     """Stream via the v1 producer (legacy SSE endpoints)."""
     run_id = job.identity.run_id
-    async for event_type, event_data in stream_graph_events(
+    events = stream_graph_events(
         graph=graph,
         input_data=execution_input,
         config=run_config,
@@ -269,16 +289,18 @@ async def _stream_legacy(
         durability=job.execution.durability,
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
-    ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (event_type, event_data))
+    )
+    async with aclosing(events):
+        async for event_type, event_data in events:
+            event_id = await broker_manager.allocate_event_id(run_id)
+            await streaming_service.put_to_broker(run_id, event_id, (event_type, event_data))
 
-        if isinstance(event_data, dict) and "__interrupt__" in event_data:
-            result.has_interrupt = True
-        if event_type.startswith("values"):
-            result.data = event_data
-        if event_type == "values" and _is_state(event_data):
-            result.state = event_data
+            if isinstance(event_data, dict) and "__interrupt__" in event_data:
+                result.has_interrupt = True
+            if event_type.startswith("values"):
+                result.data = event_data
+            if event_type == "values" and _is_state(event_data):
+                result.state = event_data
 
 
 async def _stream_native_v2(
@@ -295,26 +317,28 @@ async def _stream_native_v2(
     state is the last ``values`` event's ``params.data``.
     """
     run_id = job.identity.run_id
-    async for method, event in stream_native_v3_events(
+    events = stream_native_v3_events(
         graph=graph,
         input_data=execution_input,
         config=run_config,
         context=job.execution.context,
         durability=job.execution.durability,
-    ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (method, event))
+    )
+    async with aclosing(events):
+        async for method, event in events:
+            event_id = await broker_manager.allocate_event_id(run_id)
+            await streaming_service.put_to_broker(run_id, event_id, (method, event))
 
-        params = event.get("params", {})
-        data = params.get("data")
-        # Interrupts ride on values.params.interrupts, or as an __interrupt__ key
-        # in a values/updates payload (the path session.py routes to input.requested).
-        if params.get("interrupts") or (isinstance(data, dict) and "__interrupt__" in data):
-            result.has_interrupt = True
-        if method == "values" and isinstance(data, dict):
-            result.data = data
-            if _is_state(data):
-                result.state = data
+            params = event.get("params", {})
+            data = params.get("data")
+            # Interrupts ride on values.params.interrupts, or as an __interrupt__ key
+            # in a values/updates payload (the path session.py routes to input.requested).
+            if params.get("interrupts") or (isinstance(data, dict) and "__interrupt__" in data):
+                result.has_interrupt = True
+            if method == "values" and isinstance(data, dict):
+                result.data = data
+                if _is_state(data):
+                    result.state = data
 
 
 def _build_run_config(job: RunJob) -> dict[str, Any]:
@@ -326,6 +350,7 @@ def _build_run_config(job: RunJob) -> dict[str, Any]:
         additional_config=job.execution.config,
         checkpoint=job.execution.checkpoint,
     )
+    config["metadata"]["run_id"] = job.identity.run_id
     if job.behavior.interrupt_before is not None:
         items = job.behavior.interrupt_before
         config["interrupt_before"] = items if isinstance(items, list) else [items]

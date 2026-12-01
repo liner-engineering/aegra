@@ -183,7 +183,7 @@ class TestAcquireAndLoad:
 
 class TestReleaseLease:
     @pytest.mark.asyncio
-    async def test_clears_claimed_by_and_lease_expires_at(self) -> None:
+    async def test_releases_the_owned_claim_but_keeps_a_running_lease_recoverable(self) -> None:
         session = AsyncMock()
         session.execute = AsyncMock()
         session.commit = AsyncMock()
@@ -194,6 +194,10 @@ class TestReleaseLease:
 
         session.execute.assert_awaited_once()
         session.commit.assert_awaited_once()
+        sql = str(session.execute.await_args.args[0].compile())
+        assert "lease_expires_at=CASE WHEN (runs.status =" in sql
+        assert "THEN runs.lease_expires_at END" in sql
+        assert "AND runs.claimed_by =" in sql
 
 
 # ------------------------------------------------------------------
@@ -878,6 +882,43 @@ class TestExecuteAndRelease:
 
 class TestExecuteWithLease:
     @pytest.mark.asyncio
+    async def test_worker_cancellation_waits_for_inflight_lease_loss_cleanup(self) -> None:
+        run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        job_started = asyncio.Event()
+        closing = asyncio.Event()
+        allow_close = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def execute(job: RunJob) -> None:
+            job_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closing.set()
+                await allow_close.wait()
+                closed.set()
+
+        async def lose_lease(run_id: str, worker_name: str, *, job_task: asyncio.Task[None]) -> None:
+            await job_started.wait()
+            job_task.cancel()
+
+        loaded = MagicMock(spec=_LoadedRun, job=_make_run_job(), trace={})
+        with (
+            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=loaded),
+            patch(f"{MODULE}._restore_trace_context"),
+            patch(f"{MODULE}.execute_run", side_effect=execute),
+            patch(f"{MODULE}._heartbeat_loop", side_effect=lose_lease),
+            patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
+        ):
+            task = asyncio.create_task(WorkerExecutor()._execute_with_lease(run_id, "worker-0"))
+            await asyncio.wait_for(closing.wait(), 1)
+            task.cancel()
+            allow_close.set()
+            await task
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
     async def test_cancels_job_task_in_finally(self) -> None:
         """Regression: when _execute_with_lease is cancelled (e.g. by wait_for
         timeout), the inner job_task must also be cancelled to prevent orphaned
@@ -1018,6 +1059,7 @@ class TestRequeueDrainedRuns:
         sql = str(stmt.compile())
         assert "UPDATE runs SET" in sql
         assert "runs.status IN" in sql
+        assert "runs.claimed_by IS NULL" in sql
         assert "RETURNING runs.run_id" in sql
         assert mock_client.rpush.await_count == 2
         pushed = [call.args for call in mock_client.rpush.await_args_list]

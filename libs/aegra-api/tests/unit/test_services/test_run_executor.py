@@ -2,11 +2,16 @@
 
 import asyncio
 import contextlib
+import operator
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_stream_writer
+from langgraph.graph import START, StateGraph
+from langgraph.types import interrupt
 
 from aegra_api.core.active_runs import executing_runs
 from aegra_api.models.auth import User
@@ -24,6 +29,7 @@ from aegra_api.services.run_executor import (
     _stream_native_v2,
     _timeout_cancellations,
     execute_run,
+    run_cancellation_reason,
 )
 from aegra_api.services.webhook_delivery import RunOutcome, report_run
 
@@ -39,6 +45,192 @@ def _make_job(run_id: str = "run-1") -> RunJob:
         user=User(identity="user-1"),
         execution=RunExecution(input_data={"msg": "hello"}),
     )
+
+
+class _RecoveryState(TypedDict, total=False):
+    note: str
+    approval: str
+    result: str
+    events: Annotated[list[str], operator.add]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_worker_handoff_keeps_checkpoint_when_broker_publish_is_cancelled(native: bool) -> None:
+    run_id = "10000000-0000-7000-8000-000000000001"
+    at_broker = asyncio.Event()
+    node_cancelled = asyncio.Event()
+
+    async def write(state: _RecoveryState) -> _RecoveryState:
+        if at_broker.is_set():
+            return {"result": state["note"]}
+        get_stream_writer()({"progress": "write"})
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if run_cancellation_reason(run_id) == "shutdown":
+                raise
+            return {"result": "cancelled"}
+        finally:
+            node_cancelled.set()
+
+    graph = StateGraph(_RecoveryState).add_node("write", write).add_edge(START, "write").compile(InMemorySaver())
+
+    @contextlib.asynccontextmanager
+    async def load_graph(*args: object, **kwargs: object) -> AsyncIterator[Any]:
+        yield graph
+
+    async def publish(_run_id: str, _event_id: str, event: tuple[str, Any]) -> None:
+        if event[0] == "custom":
+            at_broker.set()
+            await asyncio.Future()
+
+    job = _make_job(run_id).model_copy(
+        update={
+            "execution": RunExecution(
+                input_data={"note": "approved"},
+                durability="sync",
+                stream_mode=["values", "custom"],
+                event_streaming_v2=native,
+            )
+        }
+    )
+    with (
+        patch.object(run_executor_module, "get_langgraph_service", return_value=MagicMock(get_graph=load_graph)),
+        patch.object(run_executor_module.broker_manager, "allocate_event_id", new_callable=AsyncMock),
+        patch.object(run_executor_module.streaming_service, "put_to_broker", side_effect=publish),
+        patch.object(run_executor_module, "start_run", new_callable=AsyncMock, return_value=True),
+        patch.object(run_executor_module, "finalize_run", new_callable=AsyncMock) as finalize,
+    ):
+        task = asyncio.create_task(execute_run(job))
+        try:
+            await asyncio.wait_for(at_broker.wait(), 3)
+        finally:
+            _shutdown_cancellations.add(run_id)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert node_cancelled.is_set()
+        saved = await graph.aget_state({"configurable": {"thread_id": job.identity.thread_id}})
+        assert saved.next == ("write",)
+        assert "result" not in saved.values
+        finalize.assert_not_awaited()
+
+        result = await run_executor_module._stream_graph(job.model_copy(update={"recover_checkpoint": True}))
+        assert result.data["result"] == "approved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval", [False, True])
+async def test_worker_handoff_continues_without_reapplying_input(approval: bool) -> None:
+    saver = InMemorySaver()
+    at_finish = asyncio.Event()
+    commits: list[str] = []
+
+    async def write(state: _RecoveryState) -> _RecoveryState:
+        if state["note"] == "seed":
+            return {"approval": "seed"}
+        note = interrupt(state["note"]) if approval else state["note"]
+        commits.append(note)
+        return {"approval": note}
+
+    async def finish(state: _RecoveryState) -> _RecoveryState:
+        if state["approval"] != "seed" and not at_finish.is_set():
+            at_finish.set()
+            await asyncio.Event().wait()
+        return {"result": state["approval"]}
+
+    graph = (
+        StateGraph(_RecoveryState)
+        .add_node("write", write)
+        .add_node("finish", finish)
+        .add_edge(START, "write")
+        .add_edge("write", "finish")
+        .compile(checkpointer=saver)
+    )
+
+    @contextlib.asynccontextmanager
+    async def load_graph(*args: object, **kwargs: object) -> AsyncIterator[Any]:
+        yield graph
+
+    user = User(identity="user-1")
+    thread_id = "thread-1"
+    run_id = "10000000-0000-7000-8000-000000000001"
+    identity = RunIdentity(run_id=run_id, thread_id=thread_id, graph_id="graph-1")
+    job = RunJob(
+        identity=identity,
+        user=user,
+        execution=RunExecution(input_data={"note": "approved"}, durability="sync", event_streaming_v2=approval),
+    )
+    with (
+        patch.object(run_executor_module, "get_langgraph_service", return_value=MagicMock(get_graph=load_graph)),
+        patch.object(run_executor_module.broker_manager, "allocate_event_id", new_callable=AsyncMock),
+        patch.object(run_executor_module.streaming_service, "put_to_broker", new_callable=AsyncMock) as broker,
+    ):
+        thread_config = {"configurable": {"thread_id": thread_id}}
+        if approval:
+            first = await run_executor_module._stream_graph(job)
+            assert first.has_interrupt
+            snapshot = await graph.aget_state(thread_config)
+            [pending] = snapshot.interrupts
+            broker.reset_mock()
+            saved = await run_executor_module._stream_graph(job.model_copy(update={"recover_checkpoint": True}))
+            assert saved.has_interrupt
+            method, recovered_event = broker.await_args.args[2]
+            assert method == "values"
+            assert recovered_event["params"]["interrupts"] == (pending,)
+            run_id = "10000000-0000-7000-8000-000000000002"
+            job = RunJob(
+                identity=identity.model_copy(update={"run_id": run_id}),
+                user=user,
+                execution=RunExecution(
+                    command={"resume": {pending.id: "approved"}, "update": {"events": ["approved"]}},
+                    durability="sync",
+                    event_streaming_v2=True,
+                ),
+            )
+        else:
+            await graph.ainvoke({"note": "seed"}, thread_config)
+            snapshot = await graph.aget_state(thread_config)
+            start = snapshot.config["configurable"]["checkpoint_id"]
+            job = job.model_copy(
+                update={"execution": job.execution.model_copy(update={"checkpoint": {"checkpoint_id": start}})}
+            )
+        interrupted = asyncio.create_task(
+            run_executor_module._stream_graph(job.model_copy(update={"recover_checkpoint": True}))
+        )
+        await asyncio.wait_for(at_finish.wait(), 3)
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+
+        recovery_params = {"_worker_handoff": True} if approval else {"_retry_count": 1}
+        recovered = RunJob.from_execution_params(
+            {**job.to_execution_params(), **recovery_params}, run_id=run_id, thread_id=thread_id
+        )
+        result = await run_executor_module._stream_graph(recovered)
+        assert not result.has_interrupt
+        assert result.data["result"] == "approved"
+        assert result.data["events"] == (["approved"] if approval else [])
+        finished = await run_executor_module._stream_graph(recovered)
+        assert not finished.has_interrupt
+        assert finished.data == result.data
+
+        if not approval:
+            async for saved in saver.alist(thread_config):
+                if (
+                    any(channel == "approval" for _, channel, _ in saved.pending_writes or ())
+                    and saved.metadata.get("run_id") == run_id
+                ):
+                    break
+                del saver.storage[thread_id][""][saved.checkpoint["id"]]
+            snapshot = await graph.aget_state(thread_config)
+            assert snapshot.next == () and snapshot.values["result"] == "seed"
+            recovered_writes = await run_executor_module._stream_graph(recovered)
+            assert recovered_writes.data == result.data
+
+    assert commits == ["approved"]
 
 
 def _patch_execute_run_deps() -> dict[str, MagicMock | AsyncMock]:

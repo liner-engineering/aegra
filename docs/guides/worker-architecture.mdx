@@ -189,7 +189,7 @@ sequenceDiagram
 Every instance runs a `LeaseReaper` background task that scans for runs with expired leases.
 When a worker crashes (OOM, kill signal, network partition), its heartbeat stops and the lease expires.
 The reaper resets the run to `pending` and re-enqueues it.
-The new worker resumes from the last checkpoint.
+The new worker resumes from the latest checkpoint when it belongs to the same run and streams the saved result or pending interrupt. Before the run has its own checkpoint, the worker can reapply the original input or command. Use retry-safe tool calls and command updates across that boundary.
 A run created with `durability="exit"` writes no checkpoints until it ends, so it starts over from the thread's state before the run (see [checkpoint durability](/guides/threads-and-state#checkpoint-durability)).
 Once retries are exhausted, the reaper marks the run `error`, clears ownership, and marks the thread `error` in the same transaction when no other run is active.
 

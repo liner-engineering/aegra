@@ -9,6 +9,7 @@ Single source of truth for executing a graph run. Both LocalExecutor
 import asyncio
 from contextlib import aclosing
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal, cast
 
 import structlog
@@ -67,35 +68,30 @@ async def execute_run(job: RunJob) -> None:
     # What the completion webhook reports; partial values survive a failed run.
     result = _GraphResult()
     started_at: datetime | None = None
-    executing_runs.add(run_id)
+    executing_runs.add(job.claim_id or run_id)
+    finalize = partial(
+        finalize_run, run_id, thread_id, user_id=user_id, claim_id=job.claim_id, webhook_job=job
+    )
 
     try:
-        if not await start_run(run_id, user_id=user_id):
-            logger.info("Run became terminal before execution started", run_id=run_id)
+        if not await start_run(run_id, user_id=user_id, claim_id=job.claim_id):
+            logger.info("Run became terminal or was reassigned before execution started", run_id=run_id)
             return
         started_at = datetime.now(UTC)
 
         final_output = await _stream_graph(job, result)
 
         if final_output.has_interrupt:
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
+            finalized = await finalize(
                 status="interrupted",
                 thread_status="interrupted",
                 output=final_output.data,
-                webhook_job=job,
             )
         else:
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
+            finalized = await finalize(
                 status="success",
                 thread_status="idle",
                 output=final_output.data,
-                webhook_job=job,
             )
 
     except asyncio.CancelledError:
@@ -109,16 +105,12 @@ async def execute_run(job: RunJob) -> None:
             resumes_elsewhere = True
             logger.info("Shutdown drain cancel, skipping finalize for requeue", run_id=run_id)
         elif reason == "timeout":
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
+            finalized = await finalize(
                 status="error",
                 thread_status="error",
                 output={},
                 error=_TIMEOUT_ERROR,
                 error_type="TimeoutError",
-                webhook_job=job,
             )
             if finalized:
                 await _best_effort_signal(
@@ -128,14 +120,10 @@ async def execute_run(job: RunJob) -> None:
                     "TimeoutError",
                 )
         else:
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
+            finalized = await finalize(
                 status="interrupted",
                 thread_status="idle",
                 output={},
-                webhook_job=job,
             )
             if finalized:
                 await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
@@ -143,16 +131,12 @@ async def execute_run(job: RunJob) -> None:
     except Exception as exc:
         logger.exception("Run failed", run_id=run_id)
         safe_message = f"{type(exc).__name__}: execution failed"
-        finalized = await finalize_run(
-            run_id,
-            thread_id,
-            user_id=user_id,
+        finalized = await finalize(
             status="error",
             thread_status="error",
             output={},
             error=str(exc),
             error_type=type(exc).__name__,
-            webhook_job=job,
         )
         if finalized:
             await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
@@ -164,9 +148,10 @@ async def execute_run(job: RunJob) -> None:
         _lease_loss_cancellations.discard(run_id)
         _shutdown_cancellations.discard(run_id)
         _timeout_cancellations.discard(run_id)
-        active_runs.pop(run_id, None)
+        if job.claim_id is None:
+            active_runs.pop(run_id, None)
         finish_executing(job, values=result.state, run_started_at=started_at)
-        if not resumes_elsewhere:
+        if not resumes_elsewhere and (job.claim_id is None or finalized):
             await streaming_service.cleanup_run(run_id)
             await _signal_run_done(run_id)
             await _best_effort_flush(run_id)

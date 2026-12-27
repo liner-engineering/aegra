@@ -328,8 +328,9 @@ def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str) -> None:
     Only one such update wins per run, so this is the run's only report. A run still executing in
     this process is sent by its executor instead, which adds the values it streamed and its start time.
     """
-    if run_id in executing_runs:
-        _reports_for_executor[run_id] = outcome
+    key = job.claim_id if job and job.claim_id else run_id
+    if key in executing_runs:
+        _reports_for_executor[key] = outcome
         return
     if job is not None:
         notify_run_finished(job, outcome)
@@ -337,9 +338,9 @@ def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str) -> None:
 
 def finish_executing(job: RunJob, *, values: Any, run_started_at: datetime | None) -> None:
     """Take the run out of ``executing_runs`` and send the report kept for its executor, if any."""
-    run_id = job.identity.run_id
-    # No await between the two, so report_run either kept the report here or sends it itself.
-    executing_runs.discard(run_id)
-    outcome = _reports_for_executor.pop(run_id, None)
+    key = job.claim_id or job.identity.run_id
+    # An overlapping attempt on this worker must never pick up the winner's report.
+    executing_runs.discard(key)
+    outcome = _reports_for_executor.pop(key, None)
     if outcome is not None:
         notify_run_finished(job, replace(outcome, values=values, run_started_at=run_started_at))

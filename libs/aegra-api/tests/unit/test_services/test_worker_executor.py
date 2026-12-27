@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Iterator
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from redis import ConnectionError as RedisConnectionError
@@ -25,6 +25,7 @@ from aegra_api.services.worker_executor import (
     _release_lease,
     _requeue_drained_runs,
     _restore_trace_context,
+    _WorkerAttempt,
 )
 from aegra_api.settings import settings
 
@@ -627,7 +628,7 @@ class TestExecuteAndRelease:
 
         registered_in_active: bool = False
 
-        async def mock_execute_with_lease(rid: str, wn: str) -> None:
+        async def mock_execute_with_lease(rid: str, attempt: _WorkerAttempt) -> None:
             nonlocal registered_in_active
             registered_in_active = run_id in active_runs
 
@@ -654,8 +655,9 @@ class TestExecuteAndRelease:
         executor = WorkerExecutor()
         timeout_marker_seen = False
 
-        async def slow_execute(rid: str, wn: str) -> None:
+        async def slow_execute(rid: str, attempt: _WorkerAttempt) -> None:
             nonlocal timeout_marker_seen
+            attempt.acquired = True
             try:
                 await asyncio.sleep(9999)
             except asyncio.CancelledError:
@@ -692,8 +694,12 @@ class TestExecuteAndRelease:
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
             webhook_job=mock_load.return_value,
+            claim_id=ANY,
+            allow_pending=False,
         )
-        mock_release.assert_awaited_once_with(run_id, "worker-0")
+        claim_id = mock_finalize.await_args.kwargs["claim_id"]
+        assert claim_id.startswith("worker-0:")
+        mock_release.assert_awaited_once_with(run_id, claim_id)
         assert timeout_marker_seen is True
         # Semaphore released even on timeout
         assert not semaphore.locked()
@@ -801,6 +807,8 @@ class TestExecuteAndRelease:
             thread_status="idle",
             output={},
             webhook_job=mock_load.return_value,
+            claim_id=ANY,
+            allow_pending=True,
         )
         assert run_id not in explicit_run_cancellations
         assert run_id not in active_runs
@@ -856,7 +864,7 @@ class TestExecuteAndRelease:
         allow_finalize = asyncio.Event()
         inner_cancelled = False
 
-        async def long_running(rid: str, worker_name: str) -> None:
+        async def long_running(rid: str, attempt: _WorkerAttempt) -> None:
             nonlocal inner_cancelled
             execution_started.set()
             try:
@@ -910,6 +918,8 @@ class TestExecuteAndRelease:
             thread_status="idle",
             output={},
             webhook_job=mock_load.return_value,
+            claim_id=ANY,
+            allow_pending=True,
         )
         assert run_id not in explicit_run_cancellations
         assert run_id not in active_runs
@@ -946,7 +956,7 @@ class TestExecuteWithLease:
             patch(f"{MODULE}._heartbeat_loop", side_effect=lose_lease),
             patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
         ):
-            task = asyncio.create_task(WorkerExecutor()._execute_with_lease(run_id, "worker-0"))
+            task = asyncio.create_task(WorkerExecutor()._execute_with_lease(run_id, _WorkerAttempt("worker-0", None)))
             await asyncio.wait_for(closing.wait(), 1)
             task.cancel()
             allow_close.set()
@@ -987,7 +997,7 @@ class TestExecuteWithLease:
             # The CancelledError is caught internally by _execute_with_lease's
             # except block, so the task completes normally — but the inner
             # job_task must still have been cancelled.
-            task = asyncio.create_task(executor._execute_with_lease(run_id, "worker-0"))
+            task = asyncio.create_task(executor._execute_with_lease(run_id, _WorkerAttempt("worker-0", None)))
             await asyncio.sleep(0.05)  # Let it start
             task.cancel()
             await task  # Completes normally (CancelledError is handled internally)

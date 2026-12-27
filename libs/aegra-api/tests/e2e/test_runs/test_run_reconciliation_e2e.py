@@ -270,7 +270,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
         semaphore = asyncio.Semaphore(1)
         await semaphore.acquire()
 
-        async def slow_execution(_run_id: str, _worker_name: str) -> None:
+        async def slow_execution(_run_id: str, _attempt: object) -> None:
             await asyncio.sleep(60)
 
         try:

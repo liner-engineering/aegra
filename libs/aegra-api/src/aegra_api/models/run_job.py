@@ -80,6 +80,8 @@ class RunJob(BaseModel):
     execution: RunExecution = RunExecution()
     behavior: RunBehavior = RunBehavior()
     recover_checkpoint: bool = Field(default=False, exclude=True)
+    # An attempt's claim belongs to the worker that acquired it, never the queued job.
+    claim_id: str | None = Field(default=None, exclude=True)
     # JSONB-persisted; deliberately ``dict[str, Any]`` so legacy/drifted rows stay readable via
     # ``from_run_orm``. OTEL boundary in ``merge_run_metadata`` filters at emit. Do not narrow.
     run_metadata: dict[str, Any] = Field(default_factory=dict)

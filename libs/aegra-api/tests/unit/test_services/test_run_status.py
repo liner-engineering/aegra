@@ -188,6 +188,39 @@ class TestFinalizeRun:
         session.commit.assert_not_awaited()
         session.rollback.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_stale_claim_cannot_complete_a_reassigned_run(self) -> None:
+        session = _make_mock_session()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(return_value=result)
+
+        with (
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+            patch(
+                "aegra_api.services.run_status.set_thread_status_if_no_active_runs",
+                new_callable=AsyncMock,
+            ) as mock_set_thread,
+            patch("aegra_api.services.run_status.report_run") as mock_report,
+        ):
+            finalized = await finalize_run(
+                "run-1",
+                "thread-1",
+                user_id="user-1",
+                status="success",
+                thread_status="idle",
+                webhook_job=None,
+                claim_id="worker-0:stale",
+            )
+
+        assert finalized is False
+        where = str(session.execute.await_args.args[0].whereclause.compile(compile_kwargs={"literal_binds": True}))
+        assert "runs.status = 'running' AND runs.claimed_by = 'worker-0:stale'" in where
+        assert " OR " not in where
+        mock_set_thread.assert_not_awaited()
+        mock_report.assert_not_called()
+        session.commit.assert_not_awaited()
+
 
 def _session_whose_update(*, wins: bool, events: list[str]) -> AsyncMock:
     """A session whose conditional UPDATE matches the run when *wins*, recording each commit in *events*."""

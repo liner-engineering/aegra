@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import CursorResult, exists, or_, select, update
+from sqlalchemy import CursorResult, Update, and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.orm import Run as RunORM
@@ -27,17 +27,23 @@ _serializer = GeneralSerializer()
 ACTIVE_RUN_STATES = ("pending", "running")
 
 
-async def start_run(run_id: str, *, user_id: str) -> bool:
+def _active_run_update(run_id: str, user_id: str, claim_id: str | None, *, allow_pending: bool = False) -> Update:
+    stmt = update(RunORM).where(RunORM.run_id == run_id, RunORM.user_id == user_id)
+    if claim_id is None:
+        return stmt.where(RunORM.status.in_(ACTIVE_RUN_STATES))
+    # The reaper can transfer ownership at any point before this UPDATE takes the row lock.
+    owned = and_(RunORM.status == "running", RunORM.claimed_by == claim_id)
+    if allow_pending:
+        return stmt.where(or_(owned, and_(RunORM.status == "pending", RunORM.claimed_by.is_(None))))
+    return stmt.where(owned)
+
+
+async def start_run(run_id: str, *, user_id: str, claim_id: str | None = None) -> bool:
     """Move an active run to running without reviving a terminal run."""
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
-            update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.user_id == user_id,
-                RunORM.status.in_(ACTIVE_RUN_STATES),
-            )
+            _active_run_update(run_id, user_id, claim_id)
             .values(status="running", updated_at=datetime.now(UTC))
             .returning(RunORM.run_id)
         )
@@ -161,15 +167,16 @@ async def finalize_run(
     status: str,
     thread_status: str,
     webhook_job: RunJob | None,
+    claim_id: str | None = None,
+    allow_pending: bool = False,
     output: Any = None,
     error: str | None = None,
     error_type: str = "Error",
 ) -> bool:
     """Conditionally update run and thread status in one transaction, then report the run.
 
-    Returns false when another actor has already made the run terminal. This
-    prevents an expired worker from overwriting a reconciled cancellation, and
-    leaves the run's webhook to that actor, so every run is reported once.
+    Only the winning update may change the thread or report the run. Workers
+    must still own the claim. Local execution and deletion have no worker claim.
     """
     validated_run = validate_run_status(status)
     validated_thread = validate_thread_status(thread_status)
@@ -186,18 +193,13 @@ async def finalize_run(
 
     async with maker() as session:
         result = await session.execute(
-            update(RunORM)
-            .where(
-                RunORM.run_id == run_id,
-                RunORM.user_id == user_id,
-                RunORM.status.in_(ACTIVE_RUN_STATES),
-            )
+            _active_run_update(run_id, user_id, claim_id, allow_pending=allow_pending)
             .values(**run_values)
             .returning(RunORM.run_id)
         )
         if result.scalar_one_or_none() is None:
             await session.rollback()
-            logger.info("Skipped finalizing terminal run", run_id=run_id, status=validated_run)
+            logger.info("Skipped finalizing terminal or reassigned run", run_id=run_id, status=validated_run)
             return False
 
         await set_thread_status_if_no_active_runs(

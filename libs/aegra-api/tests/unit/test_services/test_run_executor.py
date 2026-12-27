@@ -271,7 +271,7 @@ class TestExecuteRunSuccess:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", claim_id=None)
 
         # finalize_run called once for success
         mock_finalize.assert_awaited_once()
@@ -304,7 +304,7 @@ class TestExecuteRunCancelledError:
             with pytest.raises(asyncio.CancelledError):
                 await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", claim_id=None)
         # finalize_run called for "interrupted"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "interrupted"
@@ -346,6 +346,7 @@ class TestExecuteRunCancelledError:
             output={},
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
+            claim_id=None,
             webhook_job=job,
         )
         mock_streaming.signal_run_error.assert_awaited_once_with(
@@ -378,7 +379,7 @@ class TestExecuteRunException:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", claim_id=None)
         # finalize_run called for "error"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "error"
